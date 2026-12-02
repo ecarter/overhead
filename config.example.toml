@@ -1,0 +1,31 @@
+# Copy to config.toml and keep what you need: every setting is optional, and these are the defaults
+# (except home, which has none). A source that isn't there is simply empty; turn it off to say so on
+# screen.
+
+title = "OVERHEAD"
+subtitle = ""            # shown after the title as "// SUBTITLE"
+units = "mi"             # distances: "mi" or "km" (altitude stays in feet, speed in knots)
+hide_home = false        # true leaves the coordinates off the screen
+# home = [38.9717, -95.2353]   # latitude, longitude; only needed if readsb doesn't know its location
+
+# 127.0.0.1 serves this computer only. Anyone who can reach another address can read where home is.
+bind = "127.0.0.1"
+port = 8547
+
+[adsb]
+enabled = true
+data = "/run/readsb"     # a folder with aircraft.json (readsb or dump1090-fa), or its web
+                         # address, such as "http://radio.local/tar1090/data"
+history = "/run/tar1090" # tar1090's history, for the last 15 minutes of paths: a folder, or a web
+                         # address such as "http://radio.local/tar1090/chunks". "" for none
+
+[mesh]
+enabled = true           # needs the meshtastic Python package
+host = "127.0.0.1"       # meshtasticd, or a node's own address. It serves one client at a time.
+port = 4403
+band = "906 MHz"         # the label on the LoRa meter
+
+[gps]
+enabled = true
+host = "127.0.0.1"       # gpsd
+port = 2947

@@ -1,0 +1,525 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>overhead</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #161718; overflow: hidden; cursor: none; }
+  canvas { display: block; position: absolute; left: 0; top: 0; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="m"></canvas>
+<canvas id="u"></canvas>
+<script>
+addEventListener('error', e => { document.title = 'ERR ' + e.message + ' @' + e.lineno; });
+/*
+ overhead: what the radios hear, as a film-UI tactical display.
+
+ Line art throughout: solid strokes, except plane paths, which are dotted.
+ Every moving or blinking thing is tied to real data:
+
+  map        true map around home laid on a ground plane seen at an angle; the view swings
+             gently (about 15 degrees either way, 2.5 min) so the depth reads; zoomed so most
+             of what is heard fills it
+  axes       N-S and E-W lines through home on the ground, a tick every mile (or km), labelled every 5
+  aircraft   flies at its altitude above the ground: plane icon on its heading, drop line to a
+             shadow ring; dotted 15-min path in the air; target brackets that lock on when first
+             heard; leader line to a data block (callsign, alt, speed, distance, bearing)
+  node       antenna icon where it last reported, dimmer the longer since heard (24 h)
+  packet     line on the ground from sender to home, fading over 2 min; ring at the sender;
+             a log line
+  home       reticle on the ground that turns at a speed set by the ADS-B message rate
+  scan line  one pass across the ground, north to south, per data refresh (2 s)
+  panels     band meters (GNSS sats used, ADS-B aircraft, LoRa packets in 10 min) whose status
+             light blinks on each event; sparklines of msgs/s and packets/min; GNSS sky dial;
+             track list; packet log typed out as it arrives
+  corners    brackets frame every panel that shows live data; nothing else gets them
+
+ Two canvases: the map redraws at 8 fps, the panels/log/header layer at 4 fps.
+
+ ?demo=1   invented data at a neutral place, made in the page: no radios and no bridge needed
+ ?hide=1   leave the coordinates off the screen (the header and the map's edge labels)
+ ?units=km  distances in km instead of miles   ?title=NAME  another title (both also in config.toml)
+ ?still=1  draw once (headless); with demo, always the same moment
+*/
+const Q = new URLSearchParams(location.search);
+const STILL = Q.has('still'), DEMO = Q.has('demo');
+// what the bridge's config says, with the address bar having the last word
+const ui = { title: 'OVERHEAD', subtitle: '', units: 'mi', hide: false, band: '906 MHz' };
+let sources = { adsb: true, mesh: true, gps: true };
+function settings(given) {
+  Object.assign(ui, given);
+  if (Q.has('hide')) ui.hide = Q.get('hide') !== '0';
+  if (['mi', 'km'].includes(Q.get('units'))) ui.units = Q.get('units');
+  if (Q.get('title')) { ui.title = Q.get('title'); ui.subtitle = ''; }
+}
+settings();
+const perMi = () => ui.units === 'km' ? 1.609344 : 1;   // distances are worked out in miles and shown in ui.units
+const hemi = (v, pos, neg, d) => { const r = Math.abs(v).toFixed(d); return r + (Number(r) ? (v < 0 ? neg : pos) : ''); };
+const deg = (v, pos, neg) => { const r = Math.abs(v).toFixed(3); return `${r}°${Number(r) ? (v < 0 ? neg : pos) : ''}`; };
+const wrapLon = v => ((v + 540) % 360 + 360) % 360 - 180;
+const MAP_FPS = 8, UI_FPS = 4, TRAIL_S = 15 * 60, LINK_S = 120, PULSE_S = 5, FLARE_S = 8, LOCK_S = 1.2;
+const EL = 0.92, SWING = 0.26, SWING_S = 150;        // view: elevation (rad), yaw swing (rad), period (s)
+const C = { lora: [252, 168, 69], adsb: [113, 212, 141], gnss: [115, 170, 255],
+            grid: [58, 64, 74], chrome: [128, 138, 154], dim: [84, 92, 106], text: [170, 176, 186],
+            home: [236, 238, 240], warn: [240, 96, 84] };
+const rgba = (c, a = 1) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+const FONT = '"DejaVu Sans Mono", "Noto Sans Mono", "Noto Color Emoji", monospace';
+const LW = 1.6;
+const BG = '#161718';
+
+const mc = document.getElementById('m'), uc = document.getElementById('u');
+const mx = mc.getContext('2d'), ux = uc.getContext('2d');
+let cx = mx;                                          // the context the primitives draw on
+let W, H, M, P, fs, fsS, fsB;
+function layout() {
+  W = mc.width = uc.width = innerWidth; H = mc.height = uc.height = innerHeight;
+  fs = Math.max(11, Math.round(H * 0.0165)); fsS = Math.round(fs * 0.85); fsB = Math.round(fs * 1.25);
+  const top = fsB + 22, pw = Math.round(W * 0.29), logH = Math.round(H * 0.16);
+  M = { x: 12, y: top + 8, w: W - pw - 34, h: H - top - logH - 30 };
+  P = { x: W - pw - 12, y: top + 8, w: pw, h: H - top - 20 };
+  M.log = { x: 12, y: M.y + M.h + 10, w: M.w, h: logH };
+}
+addEventListener('resize', () => { layout(); if (STILL && poll.tried) frame(performance.now()); });
+layout();
+
+// ---- geography -> ground (px) -> screen -------------------------------------------------------------
+let home = null, edge = 10, edgeTarget = 10, yaw = 0;
+const ppm = () => Math.min(M.w, M.h / Math.sin(EL)) * 0.5 / edge;
+const ORIGIN = () => [M.x + M.w / 2, M.y + M.h * 0.53];
+function polar(lat, lon) {
+  const r = Math.PI / 180, a = home.lat * r, b = lat * r, dl = (lon - home.lon) * r;
+  const dist = 3958.8 * Math.acos(Math.min(1, Math.sin(a) * Math.sin(b) + Math.cos(a) * Math.cos(b) * Math.cos(dl)));
+  const brg = Math.atan2(Math.sin(dl) * Math.cos(b), Math.cos(a) * Math.sin(b) - Math.sin(a) * Math.cos(b) * Math.cos(dl));
+  return [dist, brg];
+}
+function ground(lat, lon) {                          // -> [X east px, Y north px, mi, brg]
+  const [mi, brg] = polar(lat, lon), k = ppm();
+  return [mi * k * Math.sin(brg), mi * k * Math.cos(brg), mi, brg];
+}
+function proj(X, Y, Z = 0) {                         // ground/air px -> [sx, sy, scale]
+  const c = Math.cos(yaw), s = Math.sin(yaw), xr = X * c - Y * s, yr = X * s + Y * c;
+  const F = Math.max(M.w, M.h) * 2.4, depth = yr * Math.cos(EL) - Z * Math.sin(EL), k = F / (F + depth);
+  const [ox, oy] = ORIGIN();
+  return [ox + xr * k, oy - (yr * Math.sin(EL) + Z * Math.cos(EL)) * k, k];
+}
+const at = (lat, lon, Z = 0) => { const g = ground(lat, lon); const p = proj(g[0], g[1], Z); return [p[0], p[1], g[2], g[3], p[2]]; };
+const altZ = ft => 90 * Math.sqrt(Math.max(0, ft) / 40000);   // altitude -> height above the ground, px
+
+// ---- state ----------------------------------------------------------------------------------------------
+const trails = new Map(), firstSeen = new Map(), flares = new Map();
+let live = [], nodes = [], pulses = [], links = [], sats = [], seq = 0, skew = 0, mesh = false, msgs = 0;
+let log = [];
+const hist = { msgs: [], pkts: [] };
+const blink = { gnss: 0, adsb: 0, lora: 0 };
+const STILL_T = 1760011200;                           // the moment a demo still shows
+const now = () => STILL && DEMO ? STILL_T + 2 : Date.now() / 1000 + skew;
+
+// ---- demo: everything here is invented, and a function of the time, so it needs no bridge ---------------
+const demo = {
+  home: { lat: 38.9717, lon: -95.2353 },
+  names: ['KITE', 'KILN', 'DPT', 'PKT', 'HRN', 'TIN', 'LT2', 'QRY', 'SYC', 'CRN', 'M14', 'OAK',
+          'FERN', 'GATE', 'PLUM', 'WELL', 'RUST', 'MOSS', 'BARN', 'LARK', 'FLNT', 'HULL', 'VANE', 'COVE'],
+  kinds: ['telemetry', 'position', 'nodeinfo', 'text_message'],
+  // callsign, course (deg), how far abeam of home it passes (mi), ground speed (kt), start and end altitude (ft),
+  // and where in its crossing it starts (0 to 1)
+  flights: [['DMO204', 300, 4.5, 250, 2000, 9800, 0.622], ['DMO71', 74, -7, 410, 31000, 34000, 0.243], ['DMO518', 171, 6, 330, 24000, 11000, 0.582],
+            ['N47DM', 20, -2.5, 115, 3400, 3400, 0.441], ['DMO36', 232, 10, 440, 37000, 37000, 0.363]],
+  PACKET_S: 9, REACH_MI: 18,
+  rand(n) { let h = Math.imul(n ^ 0x9e3779b9, 0x85ebca6b); h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35); return ((h ^ h >>> 16) >>> 0) / 4294967296; },
+  place(mi, brg) {                                   // miles and bearing (rad) from home -> lat, lon
+    return [this.home.lat + mi / 69 * Math.cos(brg), this.home.lon + mi / (69 * Math.cos(this.home.lat * Math.PI / 180)) * Math.sin(brg)];
+  },
+  plane(i, t) {                                      // crosses the sky on a straight line, then again from the start
+    const [flight, course, abeam, kt, alt0, alt1, phase] = this.flights[i], miS = kt * 1.15078 / 3600;
+    const T = 2 * this.REACH_MI / miS, u = ((t / T + phase) % 1 + 1) % 1, along = (2 * u - 1) * this.REACH_MI, c = course * Math.PI / 180;
+    const [lat, lon] = this.place(Math.hypot(along, abeam), c + Math.atan2(abeam, along));
+    return { hex: `de${String(i).padStart(4, '0')}`, flight, lat, lon, alt: Math.round((alt0 + (alt1 - alt0) * u) / 25) * 25,
+             rate: Math.round((alt1 - alt0) / T * 60), seen: 1, track: course, gs: kt, since: u * T };
+  },
+  packet(n) {
+    if (this.rand(n * 7 + 1) > 0.75) return null;
+    const id = this.names[Math.floor(Math.pow(this.rand(n * 7 + 2), 1.6) * this.names.length)], hops = Math.floor(this.rand(n * 7 + 4) * 4);
+    return { seq: n, t: n * this.PACKET_S, id, snr: 7 - hops * 5 - this.rand(n * 7 + 3) * 4, hops, kind: this.kinds[Math.floor(this.rand(n * 7 + 5) * 4)] };
+  },
+  msgs: t => 14 + 5 * Math.sin(t / 47) + 2.5 * Math.sin(t / 13),
+  state(t, since) {
+    const last = Math.floor(t / this.PACKET_S), packets = [];
+    for (let n = Math.max(since + 1, last - Math.floor(LINK_S / this.PACKET_S)); n <= last; n++) { const p = this.packet(n); if (p) packets.push(p); }
+    const heard = new Map();
+    for (let n = last - 60; n <= last; n++) { const p = this.packet(n); if (p) heard.set(p.id, p.t); }
+    const nodes = this.names.map((id, i) => {
+      const [lat, lon] = this.place(i === 9 ? 26 : 1 + Math.pow(this.rand(i * 5 + 11), 1.4) * 9, this.rand(i * 5 + 12) * 2 * Math.PI);
+      return { id, short: id, lat, lon, heard: Math.max(heard.get(id) || 0, t - 600 - Math.pow(this.rand(i * 5 + 13), 2) * 80000) };
+    });
+    const sats = [[40, 30, 1], [120, 62, 1], [200, 18, 0], [250, 75, 1], [310, 44, 1], [20, 10, 0], [160, 50, 1]]
+      .map(([az, el, u]) => ({ az: Math.round(az + t / 120) % 360, el, used: !!u }));
+    const st = { now: t, home: this.home, aircraft: this.flights.map((_, i) => this.plane(i, t)), nodes, packets, seq: last, sats, mesh: true, msgs: this.msgs(t) };
+    if (!since) {
+      st.trails = {};
+      st.aircraft.forEach((a, i) => {
+        const pts = [];
+        for (let ago = Math.min(TRAIL_S, a.since); ago > 5; ago -= 10) { const b = this.plane(i, t - ago); pts.push([t - ago, b.lat, b.lon, b.alt]); }
+        st.trails[a.hex] = pts;
+      });
+      for (let ago = 600; ago > 0; ago -= 10) {
+        let n = 0;
+        for (let k = Math.ceil((t - ago - 60) / this.PACKET_S); k * this.PACKET_S <= t - ago; k++) if (this.packet(k)) n++;
+        hist.msgs.push([t - ago, this.msgs(t - ago)]); hist.pkts.push([t - ago, n]);
+      }
+    }
+    return st;
+  },
+};
+
+async function poll() {
+  try {
+    const st = DEMO ? demo.state(STILL ? STILL_T : Date.now() / 1000, seq) : await (await fetch(`/live?since=${seq}`)).json();
+    settings(st.ui); if (st.sources) sources = st.sources;
+    home = st.home || null;
+    if (!home) { st.aircraft = []; st.nodes = []; st.packets = []; st.trails = null; }   // nothing can be placed without it
+    skew = st.now - Date.now() / 1000;
+    if (st.trails) for (const [hx, pts] of Object.entries(st.trails)) trails.set(hx, pts);
+    const before = new Set(live.map(a => a.hex));
+    live = st.aircraft;
+    for (const a of live) {
+      if (!firstSeen.has(a.hex)) firstSeen.set(a.hex, poll.ran ? st.now : st.now - 10);
+      if (!before.has(a.hex) && poll.ran) logLine(st.now, `ADS-B  acquire ${(a.flight || a.hex.toUpperCase()).padEnd(8)} ${(a.alt / 1000).toFixed(1)}k ft`, C.adsb);
+      let pts = trails.get(a.hex) || [];
+      const last = pts[pts.length - 1];
+      if (DEMO && a.since < 5) pts = [];             // this flight has just started again
+      if (!last || last[1] !== a.lat || last[2] !== a.lon) { pts.push([st.now - a.seen, a.lat, a.lon, a.alt]); blink.adsb = st.now; }
+      trails.set(a.hex, pts);
+    }
+    if (st.sats.length && JSON.stringify(st.sats) !== JSON.stringify(sats)) blink.gnss = st.now;
+    nodes = st.nodes; sats = st.sats; mesh = st.mesh; msgs = st.msgs || 0;
+    for (const p of st.packets) if (seq || STILL || DEMO) {
+      pulses.push(p); links.push(p); flares.set(p.id, p.t); blink.lora = Math.max(blink.lora, p.t);
+      const n = nodes.find(n => n.id === p.id);
+      logLine(p.t, `LoRa   rx ${(n ? n.short : p.id.slice(-4)).padEnd(6)} ${String(p.kind || '').padEnd(10).slice(0, 10)} snr ${(p.snr ?? 0).toFixed(1).padStart(5)}  hop ${p.hops ?? '-'}`, C.lora);
+    }
+    seq = st.seq;
+    hist.msgs.push([st.now, msgs]);
+    hist.pkts.push([st.now, links.filter(p => st.now - p.t < 60).length]);
+    for (const h of Object.values(hist)) while (h.length && st.now - h[0][0] > 600) h.shift();
+    const ds = live.map(a => polar(a.lat, a.lon)[0])
+      .concat(nodes.filter(n => st.now - n.heard < 6 * 3600).map(n => polar(n.lat, n.lon)[0])).sort((a, b) => a - b);
+    const p70 = ds.length ? ds[Math.floor(ds.length * 0.7)] : 8;
+    const nearest = live.length ? Math.min(...live.map(a => polar(a.lat, a.lon)[0])) : 0;
+    edgeTarget = Math.min(40, Math.max(5, p70 * 1.05, nearest * 1.15));
+    if (!poll.ran) edge = edgeTarget;
+    poll.ran = true; poll.at = st.now;
+  } catch (e) { }
+  poll.tried = true;
+  if (!STILL) setTimeout(poll, 2000);
+}
+function logLine(t, text, col) { log.push({ t, text, col }); log.sort((a, b) => a.t - b.t); if (log.length > 30) log.shift(); }
+
+// ---- primitives (draw on cx) ------------------------------------------------------------------------------
+function line(pts, col, a = 1, w = LW, dash = null) {
+  cx.strokeStyle = rgba(col, a); cx.lineWidth = w; cx.setLineDash(dash || []);
+  cx.beginPath(); pts.forEach(([x, y], i) => i ? cx.lineTo(x, y) : cx.moveTo(x, y)); cx.stroke(); cx.setLineDash([]);
+}
+function text(s, x, y, col, a = 1, size = fs, align = 'left', base = 'alphabetic') {
+  cx.font = `${size}px ${FONT}`; cx.fillStyle = rgba(col, a); cx.textAlign = align; cx.textBaseline = base; cx.fillText(s, x, y);
+}
+function brackets(x, y, w, h, col, a = 1, len = 12, wt = LW) {
+  for (const [px, py, dx, dy] of [[x, y, 1, 1], [x + w, y, -1, 1], [x, y + h, 1, -1], [x + w, y + h, -1, -1]])
+    line([[px + dx * len, py], [px, py], [px, py + dy * len]], col, a, wt);
+}
+function panel(x, y, w, h, title) {
+  line([[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]], C.dim, 0.35, 1);
+  brackets(x, y, w, h, C.chrome, 0.95, 10, LW);
+  const tw = (title.length + 2) * fsS * 0.62;
+  cx.fillStyle = BG; cx.fillRect(x + 14, y - fsS * 0.7, tw, fsS * 1.3);
+  text(title, x + 14 + fsS * 0.6, y + 1, C.chrome, 1, fsS, 'left', 'middle');
+}
+function groundLine(a, b, col, alpha, w = LW, dash = null) { line([proj(...a), proj(...b)], col, alpha, w, dash); }
+function groundCircle(X, Y, r, n = 40, a0 = 0, a1 = Math.PI * 2) {
+  const out = [];
+  for (let i = 0; i <= n; i++) { const a = a0 + (a1 - a0) * i / n; out.push(proj(X + r * Math.sin(a), Y + r * Math.cos(a))); }
+  return out;
+}
+function planeIcon(x, y, dir, col, s = 1.6) {
+  cx.save(); cx.translate(x, y); cx.rotate(dir); cx.scale(s, s);
+  cx.strokeStyle = rgba(col); cx.fillStyle = BG; cx.lineWidth = LW / s * 1.05; cx.lineJoin = 'round';
+  cx.beginPath();
+  cx.moveTo(0, -8); cx.lineTo(1.5, -2.5); cx.lineTo(8, 1.5); cx.lineTo(8, 3.2); cx.lineTo(1.5, 1.4);
+  cx.lineTo(1.1, 5.4); cx.lineTo(3.4, 7.2); cx.lineTo(3.4, 8.3); cx.lineTo(0, 7.5); cx.lineTo(-3.4, 8.3); cx.lineTo(-3.4, 7.2);
+  cx.lineTo(-1.1, 5.4); cx.lineTo(-1.5, 1.4); cx.lineTo(-8, 3.2); cx.lineTo(-8, 1.5); cx.lineTo(-1.5, -2.5); cx.closePath();
+  cx.fill(); cx.stroke(); cx.restore();
+}
+function antenna(x, y, col, a, fl = 0, sc = 1) {
+  const h = (15 + fl * 5) * sc, s = 6 * sc;
+  line([[x, y], [x, y - h]], col, a, LW);
+  line([[x - s, y - h + s], [x, y - h], [x + s, y - h + s]], col, a, LW);
+  line([[x - s * 0.55, y - h + s * 1.9], [x, y - h + s * 1.1], [x + s * 0.55, y - h + s * 1.9]], col, a * 0.8, LW * 0.8);
+}
+function niceStep(deg, n) { for (const s of [0.01, 0.02, 0.025, 0.05, 0.1, 0.2, 0.25, 0.5, 1]) if (deg / s <= n) return s; return 2; }
+const hm = t => new Date(t * 1000).toLocaleTimeString('en-GB');
+const brgDeg = b => ((b * 180 / Math.PI) + 360) % 360;
+function edgeLabelPoint(p0, p1, axis, v) {          // where a projected line crosses x=v or y=v
+  const i = axis === 'x' ? 0 : 1, d = p1[i] - p0[i];
+  if (Math.abs(d) < 1e-6) return null;
+  const u = (v - p0[i]) / d; if (u < 0 || u > 1) return null;
+  return [p0[0] + (p1[0] - p0[0]) * u, p0[1] + (p1[1] - p0[1]) * u];
+}
+
+// ---- map (10 fps) ---------------------------------------------------------------------------------------------
+function drawMap(t) {
+  cx = mx;
+  cx.fillStyle = BG; cx.fillRect(0, 0, W, H);
+  cx.lineCap = 'round'; cx.lineJoin = 'round';
+  if (!home) {
+    brackets(M.x, M.y, M.w, M.h, C.chrome, 1, 22, LW * 1.2);
+    const why = poll.ran ? ['NO HOME POSITION', 'set home in config.toml,', 'or give readsb its location'] : ['NO BRIDGE', 'start bridge.py, or add ?demo=1'];
+    why.forEach((l, i) => text(l, M.x + M.w / 2, M.y + M.h / 2 + i * fs * 1.8, i ? C.chrome : C.warn, 1, i ? fs : fsB, 'center'));
+    return;
+  }
+  const k = ppm();
+  cx.save(); cx.beginPath(); cx.rect(M.x, M.y, M.w, M.h); cx.clip();
+  // graticule on the ground (straight lines stay straight in perspective: project the ends)
+  const spanMi = Math.max(M.w, M.h) / k * 1.15, latSpan = spanMi / 69, lonSpan = spanMi / (69 * Math.max(0.05, Math.cos(home.lat * Math.PI / 180)));
+  const step = niceStep(edge / 69 * 2, 6), minor = step / 5;
+  // toward the poles a degree of longitude shrinks, so its lines need to be further apart
+  const wide = Math.abs(home.lat) > 60 ? Math.ceil(1 / Math.max(0.05, Math.cos(home.lat * Math.PI / 180))) : 1, stepX = step * wide, minorX = minor * wide;
+  const gLat = (v, a) => ground(v, home.lon + a * lonSpan), gLon = (v, a) => ground(home.lat + a * latSpan, v);
+  for (let v = Math.ceil(Math.max(-90, home.lat - latSpan) / minor) * minor; v <= Math.min(90, home.lat + latSpan); v += minor) {
+    const a = gLat(v, -1), b = gLat(v, 1), major = Math.abs(v / step - Math.round(v / step)) < 1e-6;
+    const p0 = proj(a[0], a[1]), p1 = proj(b[0], b[1]);
+    line([p0, p1], C.grid, major ? 0.85 : 0.3, major ? 1.2 : 0.8);
+    if (major && !ui.hide) { const q = edgeLabelPoint(p0, p1, 'x', M.x + 6); if (q && q[1] > M.y + 20 && q[1] < M.y + M.h - 20) text(deg(v, 'N', 'S'), q[0], q[1] - 4, C.dim, 1, fsS); }
+  }
+  for (let v = Math.ceil((home.lon - lonSpan) / minorX) * minorX; v <= home.lon + lonSpan; v += minorX) {
+    const a = gLon(v, -1), b = gLon(v, 1), major = Math.abs(v / stepX - Math.round(v / stepX)) < 1e-6;
+    const p0 = proj(a[0], a[1]), p1 = proj(b[0], b[1]);
+    line([p0, p1], C.grid, major ? 0.85 : 0.3, major ? 1.2 : 0.8);
+    if (major && !ui.hide) { const q = edgeLabelPoint(p0, p1, 'y', M.y + M.h - 8); if (q && q[0] > M.x + 20 && q[0] < M.x + M.w - 60) text(deg(wrapLon(v), 'E', 'W'), q[0] + 4, q[1], C.dim, 1, fsS); }
+  }
+  // ground axes through home
+  const ax = spanMi * k;
+  groundLine([-ax, 0], [ax, 0], C.chrome, 0.45, 1.2); groundLine([0, -ax], [0, ax], C.chrome, 0.45, 1.2);
+  const spanU = spanMi * perMi(), ku = k / perMi();    // one tick per mile or km
+  for (let m = -Math.floor(spanU); m <= spanU; m++) {
+    if (!m) continue;
+    const big = m % 5 === 0, L = big ? 7 : 4;
+    groundLine([m * ku, -L], [m * ku, L], C.chrome, big ? 0.9 : 0.55, big ? LW : 1);
+    groundLine([-L, m * ku], [L, m * ku], C.chrome, big ? 0.9 : 0.55, big ? LW : 1);
+    if (big) { const [x, y] = proj(m * ku, 0); text(`${Math.abs(m)}`, x, y - 9, C.chrome, 0.85, fsS, 'center'); }
+  }
+  // scan line: one pass across the ground, north to south, per refresh
+  const u = Math.max(0, ((t - (poll.at || t)) / 2) % 1), sy = (1 - 2 * u) * ax * 0.8;
+  groundLine([-ax, sy], [ax, sy], C.chrome, 0.3, 1.2);
+  // packet links + rings on the ground
+  links = links.filter(p => t - p.t < LINK_S);
+  for (const p of links) {
+    const n = nodes.find(n => n.id === p.id); if (!n) continue;
+    const g = ground(n.lat, n.lon), v = (t - p.t) / LINK_S;
+    groundLine([g[0], g[1]], [0, 0], C.lora, 0.75 * Math.pow(1 - v, 1.5), LW);
+  }
+  pulses = pulses.filter(p => t - p.t < PULSE_S);
+  for (const p of pulses) {
+    const n = nodes.find(n => n.id === p.id); if (!n) continue;
+    const g = ground(n.lat, n.lon), v = (t - p.t) / PULSE_S;
+    const reach = 14 + 70 * Math.min(1, Math.max(0, ((p.snr ?? 0) + 20) / 30));
+    line(groundCircle(g[0], g[1], 6 + v * reach), C.lora, 0.9 * Math.pow(1 - v, 1.5), LW);
+  }
+  // home reticle on the ground, turning with the ADS-B message rate
+  const spin = t * (0.15 + Math.min(3, msgs / 10));
+  for (let i = 0; i < 4; i++) line(groundCircle(0, 0, 26, 12, spin + i * Math.PI / 2, spin + i * Math.PI / 2 + 0.9), C.home, 0.6, LW);
+  // plane paths in the air, dotted
+  for (const [hx, pts] of trails) {
+    while (pts.length && t - pts[0][0] > TRAIL_S) pts.shift();
+    if (pts.length < 2) { if (!pts.length) trails.delete(hx); continue; }
+    let off = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const [x0, y0] = at(pts[i - 1][1], pts[i - 1][2], altZ(pts[i - 1][3] || 0)), [x1, y1] = at(pts[i][1], pts[i][2], altZ(pts[i][3] || 0));
+      const a = Math.pow(1 - Math.min(1, (t - pts[i][0]) / TRAIL_S), 1.2);
+      cx.lineDashOffset = -off; off += Math.hypot(x1 - x0, y1 - y0);
+      line([[x0, y0], [x1, y1]], C.adsb, 0.95 * a, 2.6, [0.1, 7]);
+    }
+    cx.lineDashOffset = 0;
+  }
+  // nodes: antennas standing on the ground, far ones first
+  const vis = nodes.map(n => ({ n, p: at(n.lat, n.lon) })).filter(({ p }) => p[0] > M.x - 20 && p[0] < M.x + M.w + 20 && p[1] > M.y - 10 && p[1] < M.y + M.h + 40)
+    .sort((a, b) => a.p[1] - b.p[1]);
+  for (const { n, p } of vis) {
+    const age = Math.min(1, Math.max(0, t - n.heard) / 86400), fl = flares.has(n.id) ? Math.max(0, 1 - (t - flares.get(n.id)) / FLARE_S) : 0;
+    const a = Math.min(1, 0.22 + 0.6 * Math.pow(1 - age, 3) + fl);
+    line(groundCircle(...ground(n.lat, n.lon).slice(0, 2), 4, 12), C.lora, a * 0.7, 1);
+    antenna(p[0], p[1], C.lora, a, fl, Math.min(1.3, p[4]));
+  }
+  // home
+  const [hx0, hy0] = proj(0, 0);
+  line([[hx0 - 9, hy0], [hx0 - 9, hy0 - 9], [hx0, hy0 - 17], [hx0 + 9, hy0 - 9], [hx0 + 9, hy0], [hx0 - 9, hy0]], C.home, 0.95, LW);
+  line([[hx0 - 2.5, hy0], [hx0 - 2.5, hy0 - 6], [hx0 + 2.5, hy0 - 6], [hx0 + 2.5, hy0]], C.home, 0.8, LW * 0.8);
+  const boxes = [[hx0 - 30, hy0 - 30, hx0 + 30, hy0 + 14]];
+  const free = b => !boxes.some(o => b[0] < o[2] && b[2] > o[0] && b[1] < o[3] && b[3] > o[1]);
+  // aircraft: drop line + shadow, icon, lock-on brackets, data block
+  for (const a of live) {
+    const g = ground(a.lat, a.lon), Z = altZ(a.alt), [gx, gy] = proj(g[0], g[1]), [x, y] = proj(g[0], g[1], Z);
+    line([[gx, gy], [x, y]], C.adsb, 0.55, 1.2);
+    line(groundCircle(g[0], g[1], 7, 16), C.adsb, 0.7, 1.2);
+    const hd = (a.track || 0) * Math.PI / 180, [x2, y2] = proj(g[0] + Math.sin(hd) * 20, g[1] + Math.cos(hd) * 20, Z);
+    planeIcon(x, y, Math.atan2(x2 - x, -(y2 - y)), C.adsb, 1.7);
+    const lk = Math.min(1, (t - (firstSeen.get(a.hex) || t)) / LOCK_S), half = 18 + (1 - lk) * 40;
+    brackets(x - half, y - half, half * 2, half * 2, C.adsb, 0.5 + 0.5 * lk, 7, LW);
+    boxes.push([x - half, y - half, x + half, y + half]);
+    const name = a.flight || a.hex.toUpperCase(), arrow = a.rate > 300 ? '▲' : a.rate < -300 ? '▼' : '■';
+    const rows = [`${(a.alt / 1000).toFixed(1)}k ft ${arrow}`, `${Math.round(a.gs || 0)} kt  ${(g[2] * perMi()).toFixed(1)} ${ui.units}`, `brg ${String(Math.round(brgDeg(g[3]))).padStart(3, '0')}°`];
+    cx.font = `${fsB}px ${FONT}`; let w = cx.measureText(name).width;
+    cx.font = `${fsS}px ${FONT}`; for (const r of rows) w = Math.max(w, cx.measureText(r).width);
+    w += 14; const h = fsB + rows.length * (fsS + 3) + 12;
+    for (const [dx, dy] of [[34, -34], [-34, -34], [34, 34], [-34, 34]]) {
+      const bx = dx > 0 ? x + dx : x + dx - w, by = dy > 0 ? y + dy : y + dy - h;
+      const box = [bx, by, bx + w, by + h];
+      if (!free(box) || bx < M.x + 4 || bx + w > M.x + M.w - 4 || by < M.y + 4 || by + h > M.y + M.h - 4) continue;
+      boxes.push(box);
+      const ax2 = dx > 0 ? bx : bx + w, ay2 = dy > 0 ? by : by + h;
+      line([[x + Math.sign(dx) * half * 0.7, y + Math.sign(dy) * half * 0.7], [ax2, ay2]], C.adsb, 0.8, LW);
+      cx.fillStyle = 'rgba(22,23,24,0.88)'; cx.fillRect(bx, by, w, h);
+      brackets(bx, by, w, h, C.adsb, 0.9, 7, LW);
+      text(name, bx + 7, by + 6 + fsB * 0.8, C.adsb, 1, fsB);
+      rows.forEach((r, i) => text(r, bx + 7, by + 10 + fsB + (i + 0.8) * (fsS + 3), C.adsb, 0.75, fsS));
+      break;
+    }
+  }
+  // node names
+  const order = [...vis].sort((a, b) => (flares.has(b.n.id) - flares.has(a.n.id)) || (b.n.heard - a.n.heard));
+  cx.font = `${fs}px ${FONT}`;
+  for (const { n, p } of order) {
+    const age = (t - n.heard) / 86400, fl = flares.has(n.id) ? Math.max(0, 1 - (t - flares.get(n.id)) / FLARE_S) : 0;
+    if (age > 0.25 && !fl) continue;
+    const w = cx.measureText(n.short).width, ly = p[1] - 20 * Math.min(1.3, p[4]);
+    const box = [p[0] + 8, ly - fs * 0.6, p[0] + 12 + w, ly + fs * 0.6];
+    if (!free(box)) continue;
+    boxes.push(box);
+    text(n.short, p[0] + 10, ly, C.lora, fl ? 0.6 + 0.4 * fl : 0.4 + 0.45 * (1 - age * 4), fs, 'left', 'middle');
+  }
+  cx.restore();
+  // frame + north arrow turned with the view
+  brackets(M.x, M.y, M.w, M.h, C.chrome, 1, 22, LW * 1.2);
+  const [o0x, o0y] = proj(0, 0), [o1x, o1y] = proj(0, 60), nd = Math.atan2(o1x - o0x, -(o1y - o0y));
+  const nx = M.x + M.w - 34, ny = M.y + 40;
+  cx.save(); cx.translate(nx, ny); cx.rotate(nd);
+  line([[0, 16], [0, -14]], C.text, 0.95, LW); line([[-6, -6], [0, -14], [6, -6]], C.text, 0.95, LW);
+  cx.restore();
+  cx.strokeStyle = rgba(C.dim, 0.7); cx.lineWidth = 1; cx.beginPath(); cx.arc(nx, ny, 22, 0, 7); cx.stroke();
+  text('N', nx + Math.sin(nd) * 30, ny - Math.cos(nd) * 30 + fsS * 0.35, C.text, 0.95, fsS, 'center');
+  text(`ticks 1 ${ui.units}`, M.x + 18, M.y + 18, C.dim, 1, fsS);
+}
+
+// ---- panels, log, header (4 fps) ----------------------------------------------------------------------------
+function sparkline(x, y, w, h, data, col, maxv) {
+  line([[x, y + h], [x + w, y + h]], C.dim, 0.6, 1);
+  if (data.length < 2) return;
+  const t1 = data[data.length - 1][0], t0 = t1 - 600, mxv = maxv || Math.max(1, ...data.map(d => d[1])) * 1.15;
+  const pts = data.map(([t, v]) => [x + (t - t0) / 600 * w, y + h - v / mxv * h]);
+  cx.save(); cx.beginPath(); cx.moveTo(pts[0][0], y + h); pts.forEach(p => cx.lineTo(p[0], p[1])); cx.lineTo(pts[pts.length - 1][0], y + h); cx.closePath(); cx.clip();
+  cx.strokeStyle = rgba(col, 0.3); cx.lineWidth = 1; cx.beginPath();
+  for (let hx = x - h; hx < x + w; hx += 5) { cx.moveTo(hx, y + h); cx.lineTo(hx + h, y); }
+  cx.stroke(); cx.restore();
+  line(pts, col, 0.95, LW);
+  const [lx, ly] = pts[pts.length - 1]; cx.fillStyle = rgba(col); cx.beginPath(); cx.arc(lx, ly, 2.5, 0, 7); cx.fill();
+}
+function meter(x, y, w, label, freq, value, max, col, lit, on = true) {
+  if (!on) { col = C.dim; value = 0; lit = false; }
+  const segs = 16, sw = (w - 120) / segs, n = Math.round(Math.min(1, value / max) * segs);
+  text(label, x, y, col, 1, fs); text(freq, x, y + fsS + 3, C.dim, 1, fsS);
+  for (let i = 0; i < segs; i++) {
+    const sx = x + 74 + i * sw;
+    if (i < n) { cx.fillStyle = rgba(col, 0.55 + 0.45 * (i / segs)); cx.fillRect(sx, y - fs * 0.75, sw - 2.5, fs * 1.25); }
+    else { cx.strokeStyle = rgba(C.dim, 0.5); cx.lineWidth = 1; cx.strokeRect(sx + 0.5, y - fs * 0.75 + 0.5, sw - 3.5, fs * 1.25 - 1); }
+  }
+  text(on ? String(Math.round(value)) : 'off', x + w - 6, y, col, 1, fs, 'right');
+  cx.fillStyle = rgba(col, lit ? 1 : 0.18); cx.beginPath(); cx.arc(x + w - 2, y - fs - 4, 3.5, 0, 7); cx.fill();
+}
+function drawUI(t) {
+  cx = ux;
+  cx.clearRect(0, 0, W, H);
+  cx.lineCap = 'round'; cx.lineJoin = 'round';
+  cx.fillStyle = BG;                                   // the UI layer owns everything outside the map
+  cx.fillRect(0, 0, W, M.y - 2); cx.fillRect(0, M.y + M.h + 2, W, H); cx.fillRect(M.x + M.w + 2, 0, W, H); cx.fillRect(0, 0, M.x - 2, H);
+  const x = P.x, w = P.w, pad = 14;
+  let y = P.y;
+  const h1 = fs * 3 * 2.3 + 18; panel(x, y, w, h1, 'SPECTRUM');
+  const used = sats.filter(s => s.used).length, pk10 = links.filter(p => t - p.t < 600).length, rowH = (h1 - 16) / 3;
+  meter(x + pad, y + 14 + rowH * 0.6, w - pad * 2, 'GNSS', '1575 MHz', used, 12, C.gnss, t - blink.gnss < 0.5, sources.gps);
+  meter(x + pad, y + 14 + rowH * 1.6, w - pad * 2, 'ADS-B', '1090 MHz', live.length, 12, C.adsb, t - blink.adsb < 0.5, sources.adsb);
+  meter(x + pad, y + 14 + rowH * 2.6, w - pad * 2, 'LoRa', ui.band, pk10, 30, C.lora, t - blink.lora < 0.75, sources.mesh);
+  y += h1 + 18;
+  const h2 = Math.round(P.h * 0.2); panel(x, y, w, h2, 'RATE · 10 MIN');
+  const sw = w - pad * 2, sh = (h2 - 30) / 2 - fsS - 4;
+  text(sources.adsb ? `ADS-B ${msgs.toFixed(1)} msg/s` : 'ADS-B off', x + pad, y + 12 + fsS, sources.adsb ? C.adsb : C.dim, 0.9, fsS);
+  sparkline(x + pad, y + 16 + fsS, sw, sh, sources.adsb ? hist.msgs : [], C.adsb);
+  const y2 = y + 16 + fsS + sh + 8;
+  text(sources.mesh ? `LoRa ${hist.pkts.length ? hist.pkts[hist.pkts.length - 1][1] : 0} pkt/min` : 'LoRa off', x + pad, y2 + fsS, sources.mesh ? C.lora : C.dim, 0.9, fsS);
+  sparkline(x + pad, y2 + 4 + fsS, sw, sh, sources.mesh ? hist.pkts : [], C.lora);
+  y += h2 + 18;
+  const h3 = Math.round(P.h * 0.27); panel(x, y, w, h3, 'GNSS SKY');
+  const dr = Math.min(w * 0.5, h3) / 2 - 14, dcx = x + pad + dr + 4, dcy = y + h3 / 2 + 4;
+  for (const f of [1, 2 / 3, 1 / 3]) { cx.strokeStyle = rgba(C.dim, f === 1 ? 0.9 : 0.5); cx.lineWidth = f === 1 ? LW : 1; cx.beginPath(); cx.arc(dcx, dcy, dr * f, 0, 7); cx.stroke(); }
+  line([[dcx - dr, dcy], [dcx + dr, dcy]], C.dim, 0.5, 1); line([[dcx, dcy - dr], [dcx, dcy + dr]], C.dim, 0.5, 1);
+  for (const s of sats) {
+    const b = s.az * Math.PI / 180, r = dr * (1 - s.el / 90), sx = dcx + r * Math.sin(b), sy = dcy - r * Math.cos(b);
+    cx.strokeStyle = rgba(C.gnss, s.used ? 1 : 0.5); cx.lineWidth = LW; cx.strokeRect(sx - 3.5, sy - 3.5, 7, 7);
+    if (s.used) { cx.fillStyle = rgba(C.gnss, 0.5); cx.fillRect(sx - 2, sy - 2, 4, 4); }
+  }
+  const tx = dcx + dr + 18;
+  if (sources.gps) {
+    text(`${sats.length} in view`, tx, dcy - fs, C.gnss, 0.95, fs);
+    text(`${used} used`, tx, dcy + 4, C.gnss, 0.7, fs);
+    text(used >= 4 ? '3D FIX' : 'NO FIX', tx, dcy + fs + 10, used >= 4 ? C.gnss : C.warn, (used >= 4 || Math.floor(t * 1.5) % 2) ? 0.95 : 0.3, fs);
+  } else text('GNSS off', tx, dcy + 4, C.dim, 1, fs);
+  y += h3 + 18;
+  const h4 = P.y + P.h - y; panel(x, y, w, h4, 'TRACKS');
+  const rows = [...live].sort((a, b) => polar(a.lat, a.lon)[0] - polar(b.lat, b.lon)[0]);
+  const heard1h = nodes.filter(n => t - n.heard < 3600).length;
+  let ry = y + 14 + fs;
+  for (const a of rows.slice(0, Math.max(0, Math.floor((h4 - 40) / (fs + 5)) - 1))) {
+    text(`${(a.flight || a.hex.toUpperCase()).padEnd(8)} ${String(Math.round(a.alt / 100)).padStart(3, '0')} ${(polar(a.lat, a.lon)[0] * perMi()).toFixed(1).padStart(5)}${ui.units}`, x + pad, ry, C.adsb, 0.9, fs);
+    ry += fs + 5;
+  }
+  if (!rows.length) text(sources.adsb ? 'no aircraft in range' : 'ADS-B off', x + pad, ry, C.dim, 1, fs);
+  if (sources.mesh) text(`mesh ${heard1h} nodes / 1 h · ${nodes.length} / 24 h`, x + pad, y + h4 - 10, C.lora, 0.85, fsS);
+  // log
+  const L = M.log; panel(L.x, L.y, L.w, L.h, 'RX LOG');
+  const nl = Math.floor((L.h - 18) / (fs + 4)), shown = log.slice(-nl);
+  shown.forEach((l, i) => {
+    const full = `${hm(l.t)}  ${l.text}`, s = full.slice(0, Math.floor(Math.min(1, Math.max(0, t - l.t) / 0.6) * full.length));
+    const ly = L.y + 14 + fs + i * (fs + 4);
+    text(s, L.x + 14, ly, l.col, 0.45 + 0.55 * ((i + 1) / shown.length), fs);
+    if (i === shown.length - 1 && Math.floor(t * 2) % 2) cx.fillRect(L.x + 14 + cx.measureText(s).width + 2, ly - fs * 0.8, fs * 0.55, fs);
+  });
+  if (!shown.length) text(sources.adsb || sources.mesh ? 'listening…' : 'no radios set up', L.x + 14, L.y + 14 + fs, C.dim, 1, fs);
+  // header
+  const hy = 10 + fsB * 0.9;
+  text(ui.title, 14, hy, C.home, 1, fsB);
+  cx.font = `${fsB}px ${FONT}`; const ew = cx.measureText(ui.title).width;
+  const where = home && !ui.hide ? `${hemi(home.lat, 'N', 'S', 4)} ${hemi(home.lon, 'E', 'W', 4)}   ` : '';
+  text(`${ui.subtitle ? `// ${ui.subtitle}   ` : ''}${where}RANGE ${(edge * perMi()).toFixed(1)} ${ui.units.toUpperCase()}`, 14 + ew + 10, hy, C.chrome, 1, fs);
+  const ok = mesh;
+  if (sources.mesh) text(ok ? '● MESH LINK' : '● MESH OFFLINE', W - Math.max(230, 14 + fsB * 5.4 + fs * 8), hy, ok ? C.lora : C.warn, ok ? 1 : (Math.floor(t * 2) % 2 ? 1 : 0.3), fs, 'right');
+  text(hm(t), W - 14, hy, C.home, 1, fsB, 'right');
+  text(new Date(t * 1000).toISOString().slice(11, 19) + 'Z', W - 14 - fsB * 5.4, hy, C.dim, 1, fs, 'right');
+  line([[12, hy + 10], [W - 12, hy + 10]], C.dim, 0.6, 1);
+}
+
+let lastMap = 0, lastUI = 0, lastT = 0;
+function frame(ms) {
+  if (!STILL) requestAnimationFrame(frame);
+  const t = now();
+  if (STILL || ms - lastMap >= 1000 / MAP_FPS - 2) {
+    const dt = Math.min(1, (ms - lastMap) / 1000); lastMap = ms;
+    edge += (edgeTarget - edge) * Math.min(1, dt * 0.15);
+    yaw = SWING * Math.sin(t / SWING_S * Math.PI * 2);
+    drawMap(t);
+  }
+  if (STILL || ms - lastUI >= 1000 / UI_FPS - 2) { lastUI = ms; drawUI(t); }
+}
+poll().then(() => STILL ? frame(performance.now()) : requestAnimationFrame(frame));
+</script>
+</body>
+</html>
